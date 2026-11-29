@@ -5,6 +5,7 @@
 
 #include <playerctl.h>
 #include <libsoup/soup.h>
+#include <glib/gstdio.h>
 
 #include "gtklock-module.h"
 
@@ -32,6 +33,11 @@ static int art_size = 64;
 static gchar *position = "top-center";
 static gboolean show_hidden = FALSE;
 
+static gchar *current_art_uri = NULL;
+static gchar *pending_art_uri = NULL;
+static gboolean has_art_pixbuf = FALSE;
+
+
 GOptionEntry module_entries[] = {
 	{ "art-size", 0, 0, G_OPTION_ARG_INT, &art_size, "Album art size in pixels", NULL },
 	{ "position", 0, 0, G_OPTION_ARG_STRING, &position, "Position of media player controls", NULL },
@@ -46,16 +52,32 @@ static void **module_data_from_window(struct Window *ctx) {
 
 static void set_art_from_stream(GInputStream *stream, struct playerctl *widget) {
 	g_assert(widget);
-	if(widget->destroyed) return;
+	if(widget->destroyed) {
+		if(stream) g_object_unref(stream);
+		g_clear_pointer(&pending_art_uri, g_free);
+		return;
+	}
 
 	GError *error = NULL;
 	GdkPixbuf *pixbuf = gdk_pixbuf_new_from_stream_at_scale(stream, -1, art_size, TRUE, NULL, &error);
+	if(stream) g_object_unref(stream);
+
 	if(error != NULL) {
 		g_warning("Failed loading album art (gdk_pixbuf_new_from_stream_at_scale): %s", error->message);
 		g_error_free(error);
+		g_clear_pointer(&pending_art_uri, g_free);
 		return;
 	}
-	gtk_image_set_from_pixbuf(GTK_IMAGE(widget->album_art), pixbuf);
+
+	if(pixbuf != NULL) {
+		gtk_image_set_from_pixbuf(GTK_IMAGE(widget->album_art), pixbuf);
+		gtk_widget_show(widget->album_art);
+		has_art_pixbuf = TRUE;
+		g_free(current_art_uri);
+		current_art_uri = pending_art_uri;
+		pending_art_uri = NULL;
+		g_object_unref(pixbuf);
+	}
 }
 
 static void file_callback(GObject *source_object, GAsyncResult *res, gpointer user_data) {
@@ -80,32 +102,121 @@ static void request_callback(GObject *source_object, GAsyncResult *res, gpointer
 	set_art_from_stream(stream, user_data);
 }
 
+static void setup_album_art(struct playerctl *widget);
+
+static gchar *get_art_url_from_player(PlayerctlPlayer *player) {
+	if(!player) return NULL;
+
+	GVariant *meta = NULL;
+	g_object_get(player, "metadata", &meta, NULL);
+	if(!meta) return NULL;
+
+	GVariant *val = g_variant_lookup_value(meta, "mpris:artUrl", G_VARIANT_TYPE_STRING);
+	gchar *result = NULL;
+	if(val) {
+		const gchar *uri_str = g_variant_get_string(val, NULL);
+		if(uri_str && uri_str[0] != '\0') {
+			result = g_strdup(uri_str);
+		}
+		g_variant_unref(val);
+	}
+
+	g_variant_unref(meta);
+	return result;
+}
+
+static gchar *find_latest_firefox_mpris_art(void) {
+	const gchar *home = g_get_home_dir();
+	if(!home) return NULL;
+
+	gchar *dir_path = g_build_filename(home, ".config", "mozilla", "firefox", "firefox-mpris", NULL);
+	GDir *dir = g_dir_open(dir_path, 0, NULL);
+	if(!dir) {
+		g_free(dir_path);
+		return NULL;
+	}
+
+	const gchar *entry = NULL;
+	gint64 best_mtime = -1;
+	gchar *best_path = NULL;
+
+	while((entry = g_dir_read_name(dir)) != NULL) {
+		if(!g_str_has_suffix(entry, ".png")) continue;
+
+		gchar *full_path = g_build_filename(dir_path, entry, NULL);
+		GStatBuf st;
+		if(g_stat(full_path, &st) == 0 && S_ISREG(st.st_mode)) {
+			if((gint64)st.st_mtime > best_mtime) {
+				best_mtime = (gint64)st.st_mtime;
+				g_free(best_path);
+				best_path = full_path;
+				continue;
+			}
+		}
+		g_free(full_path);
+	}
+
+	g_dir_close(dir);
+	g_free(dir_path);
+
+	if(!best_path) return NULL;
+	gchar *uri = g_filename_to_uri(best_path, NULL, NULL);
+	g_free(best_path);
+	return uri;
+}
+
 static void setup_album_art(struct playerctl *widget) {
 	g_assert(widget);
 	g_assert(!widget->destroyed);
+	if(!widget->album_art || !current_player) return;
 
-	gtk_image_set_from_icon_name(GTK_IMAGE(widget->album_art), "audio-x-generic-symbolic", GTK_ICON_SIZE_BUTTON);
+	if(!has_art_pixbuf) {
+		gtk_image_set_from_icon_name(GTK_IMAGE(widget->album_art), "audio-x-generic-symbolic", GTK_ICON_SIZE_BUTTON);
+	}
 
-	GError *error = NULL;
-	gchar *uri = playerctl_player_print_metadata_prop(current_player, "mpris:artUrl", NULL);
-	if(error != NULL) {
-		g_warning("Failed loading album art (playerctl_player_print_metadata_prop): %s", error->message);
-		g_error_free(error);
+	gchar *uri = get_art_url_from_player(current_player);
+	if(!uri || uri[0] == '\0') {
+		g_free(uri);
+		uri = NULL;
+
+		gchar *pname = NULL;
+		g_object_get(current_player, "player-name", &pname, NULL);
+		if(g_strcmp0(pname, "firefox") == 0) {
+			uri = find_latest_firefox_mpris_art();
+		}
+		g_free(pname);
+	}
+
+	if(!uri || uri[0] == '\0') {
+		g_free(uri);
 		return;
 	}
 
-	if(!uri || uri[0] == '\0') return;
+	if(current_art_uri && g_strcmp0(current_art_uri, uri) == 0) {
+		g_free(uri);
+		return;
+	}
+
+	g_free(pending_art_uri);
+	pending_art_uri = g_strdup(uri);
 
 	const char *scheme = g_uri_peek_scheme(uri);
 	if(g_strcmp0("file", scheme) == 0) {
 		GFile *file = g_file_new_for_uri(uri);
 		g_file_read_async(file, G_PRIORITY_DEFAULT, NULL, file_callback, widget);
+		g_object_unref(file);
 	} else if(g_strcmp0("http", scheme) == 0 || g_strcmp0("https", scheme) == 0) {
 		SoupMessage *msg = soup_message_new(SOUP_METHOD_GET, uri);
-		soup_session_send_async(soup_session, msg, G_PRIORITY_DEFAULT, NULL, request_callback, widget);
+		if(msg) {
+			soup_session_send_async(soup_session, msg, G_PRIORITY_DEFAULT, NULL, request_callback, widget);
+			g_object_unref(msg);
+		}
 	} else {
 		g_warning("Failed loading album art (g_uri_peek_scheme): Unknown scheme");
+		g_clear_pointer(&pending_art_uri, g_free);
 	}
+
+	g_free(uri);
 }
 
 static void play_pause(G_GNUC_UNUSED GtkButton *self, G_GNUC_UNUSED gpointer user_data) {
@@ -311,14 +422,9 @@ static struct playerctl *setup_playerctl(struct Window *ctx) {
 void g_module_unload(G_GNUC_UNUSED GModule *m) {
 	g_object_unref(player_manager);
 	g_object_unref(soup_session);
-}
-
-static void name_appeared(G_GNUC_UNUSED PlayerctlPlayerManager *self, PlayerctlPlayerName *name, G_GNUC_UNUSED gpointer user_data) {
-	if(current_player) return;
-
-	current_player = playerctl_player_new_from_name(name, NULL);
-	playerctl_player_manager_manage_player(player_manager, current_player);
-	g_object_unref(current_player);
+	g_clear_pointer(&current_art_uri, g_free);
+	g_clear_pointer(&pending_art_uri, g_free);
+	has_art_pixbuf = FALSE;
 }
 
 static void metadata(G_GNUC_UNUSED PlayerctlPlayer *player, G_GNUC_UNUSED GVariant *metadata, struct GtkLock *gtklock) {
@@ -345,13 +451,37 @@ static void playback_status(G_GNUC_UNUSED PlayerctlPlayer *player, PlayerctlPlay
 	setup_playback(widget, status);
 }
 
+static void on_notify_metadata(G_GNUC_UNUSED GObject *object, G_GNUC_UNUSED GParamSpec *pspec, struct GtkLock *gtklock) {
+	if(!gtklock || !gtklock->focused_window) return;
+	void **module_data = module_data_from_window(gtklock->focused_window);
+	struct playerctl *widget = *module_data;
+	if(widget && !widget->destroyed) {
+		setup_album_art(widget);
+	}
+}
+
+static void attach_player_listeners(PlayerctlPlayer *player, struct GtkLock *gtklock) {
+	if(!player) return;
+	g_signal_connect(player, "metadata", G_CALLBACK(metadata), gtklock);
+	g_signal_connect(player, "playback-status", G_CALLBACK(playback_status), gtklock);
+	g_signal_connect(player, "notify::metadata", G_CALLBACK(on_notify_metadata), gtklock);
+}
+
+static void name_appeared(G_GNUC_UNUSED PlayerctlPlayerManager *self, PlayerctlPlayerName *name, struct GtkLock *gtklock) {
+	if(current_player) return;
+
+	current_player = playerctl_player_new_from_name(name, NULL);
+	playerctl_player_manager_manage_player(player_manager, current_player);
+	attach_player_listeners(current_player, gtklock);
+	g_object_unref(current_player);
+}
+
 static void player_appeared(G_GNUC_UNUSED PlayerctlPlayerManager *self, PlayerctlPlayer *player, struct GtkLock *gtklock) {
 	struct Window *window = gtklock->focused_window;
 
 	if(window) setup_playerctl(window);
 
-	g_signal_connect(player, "metadata", G_CALLBACK(metadata), gtklock);
-	g_signal_connect(player, "playback-status", G_CALLBACK(playback_status), gtklock);
+	attach_player_listeners(player, gtklock);
 }
 
 static void player_vanished(G_GNUC_UNUSED PlayerctlPlayerManager *self, G_GNUC_UNUSED PlayerctlPlayer *player, struct GtkLock *gtklock) {
@@ -368,6 +498,10 @@ static void player_vanished(G_GNUC_UNUSED PlayerctlPlayerManager *self, G_GNUC_U
 		widget->destroyed = TRUE;
 		widget = *module_data = NULL;
 	}
+
+	g_clear_pointer(&current_art_uri, g_free);
+	g_clear_pointer(&pending_art_uri, g_free);
+	has_art_pixbuf = FALSE;
 }
 
 void on_activation(struct GtkLock *gtklock, int id) {
@@ -387,6 +521,7 @@ void on_activation(struct GtkLock *gtklock, int id) {
 		if(available_players) {
 			PlayerctlPlayerName *name = available_players->data;
 			current_player = playerctl_player_new_from_name(name, NULL);
+			attach_player_listeners(current_player, gtklock);
 			playerctl_player_manager_manage_player(player_manager, current_player);
 			g_object_unref(current_player);
 		}
@@ -396,7 +531,10 @@ void on_activation(struct GtkLock *gtklock, int id) {
 	soup_session = soup_session_new();
 }
 
+
+
 void on_focus_change(struct GtkLock *gtklock, struct Window *win, struct Window *old) {
+	g_message("signal metadata");
 	g_assert(win);
 	void **module_data = module_data_from_window(win);
 	struct playerctl *widget = *module_data;

@@ -1,9 +1,9 @@
 # gtklock-playerctl-module
-# Copyright (c) 2024 Jovan Lanik
+# Copyright (c) 2024 Jovan Lanik + BelDot
 
 project(
   'gtklock-playerctl-module', 'c',
-  version : '5.0.0',
+  version : '5.0.1',
   license : 'GPLv3',
   default_options : ['c_std=c11'],
 )
